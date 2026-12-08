@@ -364,6 +364,74 @@ async fn embedded_stdlib_and_version() {
 }
 
 #[tokio::test]
+async fn stdlib_deep_copy_and_retry() {
+    let (_registry, runtime, _tap) = harness().await;
+    let lua = runtime.handle();
+
+    // deep_copy: nesting, non-table passthrough, cycle safety
+    let copied = lua
+        .eval(
+            r#"
+            local util = require("util")
+            local src = { a = 1, b = { c = "x", d = { 2, 3 } }, f = 42, nilv = true }
+            local out = util.deep_copy(src)
+            out.b.c = "y"
+            out.b.d[1] = 99
+            assert(out.a == 1 and out.b.c == "y" and out.b.d[1] == 99 and out.b.d[2] == 3)
+            assert(src.b.c == "x" and src.b.d[1] == 2)
+            local cyc = { name = "root" }
+            cyc.self = cyc
+            local cc = util.deep_copy(cyc)
+            assert(cc.name == "root" and cc.self == cc)
+            assert(util.deep_copy(7) == 7 and util.deep_copy("s") == "s")
+            return true
+            "#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(copied, json!(true));
+
+    // retry: success on first attempt
+    let first = lua
+        .eval(
+            r#"
+            local util = require("util")
+            return util.retry(function() return "ok" end, 3, 0)
+            "#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first, json!("ok"));
+
+    // retry: success after two failures
+    let third = lua
+        .eval(
+            r#"
+            local util = require("util")
+            local n = 0
+            return util.retry(function() n = n + 1; if n < 3 then error("flaky") end return n end, 3, 0)
+            "#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(third, json!(3));
+
+    // retry: exhaustion propagates the last error
+    let exhausted = lua
+        .eval(
+            r#"
+            local util = require("util")
+            return util.retry(function() error("boom") end, 3, 0)
+            "#,
+        )
+        .await
+        .expect_err("retries must be exhausted");
+    assert!(exhausted.contains("boom"), "unexpected error: {exhausted}");
+
+    runtime.join().expect("lua thread exits cleanly");
+}
+
+#[tokio::test]
 async fn sandbox_removes_io_and_restricts_os() {
     let (_registry, runtime, _tap) = harness().await;
     let lua = runtime.handle();

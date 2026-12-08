@@ -1,6 +1,4 @@
--- util.lua — string helpers and timestamps (noisy standard library).
--- The embedded stdlib is always available via require(); contents grow in
--- Phase 6, this seed exercises the loader.
+-- util.lua — string helpers, timestamps, deep copy and retry (noisy stdlib).
 
 local util = {}
 
@@ -28,6 +26,37 @@ end
 
 function util.timestamp()
     return os.time() * 1000
+end
+
+function util.deep_copy(t)
+    local seen = {}
+    local function copy(value)
+        if type(value) ~= "table" then return value end
+        if seen[value] then return seen[value] end
+        local out = {}
+        seen[value] = out
+        for k, v in pairs(value) do
+            out[copy(k)] = copy(v)
+        end
+        return out
+    end
+    return copy(t)
+end
+
+function util.retry(fn, attempts, delay_ms)
+    attempts = attempts or 1
+    delay_ms = delay_ms or 0
+    local last_err
+    for _ = 1, attempts do
+        local ok, result = pcall(fn)
+        if ok then return result end
+        last_err = result
+        if delay_ms > 0 then
+            local deadline = os.clock() + delay_ms / 1000
+            while os.clock() < deadline do end
+        end
+    end
+    error(last_err, 0)
 end
 
 return util
