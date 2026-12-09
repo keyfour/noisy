@@ -4,8 +4,8 @@
 //! shutdown → exit 0. `--check` validates config and entry Lua without
 //! spawning anything.
 
-use noisy_core::module::NoisyModule;
 use noisy_core::lua_runtime::{check_script, LuaRuntime};
+use noisy_core::module::NoisyModule;
 use noisy_ffi::PluginModule;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use noisy_engine::app;
 use noisy_engine::config::{Config, Entry, Overrides};
+use serde_json::{json, Value as Json};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -110,9 +111,8 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             "--shutdown-timeout" => {
                 let raw = value(&mut iter, "--shutdown-timeout")?;
                 overrides.shutdown_timeout_ms = Some(
-                    raw.parse::<u64>().map_err(|_| {
-                        format!("--shutdown-timeout `{raw}` is not milliseconds")
-                    })?,
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("--shutdown-timeout `{raw}` is not milliseconds"))?,
                 );
             }
             other if other.starts_with('-') && other.len() > 2 => {
@@ -167,15 +167,32 @@ async fn run(app_dir: &Path, config: Config) -> Result<(), String> {
     let shutdown_timeout = Duration::from_millis(config.shutdown_timeout_ms);
 
     // 1. bus + registry (config first — this runs after `Config::load`).
-    let mut registry = noisy_core::registry::ModuleRegistry::with_bus(
-        noisy_core::EventBus::new(config.capacity),
-    );
+    let mut registry =
+        noisy_core::registry::ModuleRegistry::with_bus(noisy_core::EventBus::new(config.capacity));
 
     // 2. in-tree modules.
     for module in app::in_tree_modules() {
         let name = module.descriptor().name.clone();
+        let mut module_config = config.module_config(&name);
+        // The entry script's fs grants are enforced at the fs module
+        // boundary as well (specification §6.6): `[entry.permissions]` fs
+        // sections must gate the actual path checks, not just the
+        // `noisy.use` capability gate. An explicit `[fs] permissions`
+        // override in `engine.toml` takes precedence (explicit user trust).
+        if name == "fs" {
+            if let Some(permissions) = config.entry_permissions.as_ref() {
+                if permissions.grants("fs") && module_config.get("permissions").is_none() {
+                    let mut obj = match module_config {
+                        Json::Object(map) => map,
+                        _ => serde_json::Map::new(),
+                    };
+                    obj.insert("permissions".into(), json!({ "fs": permissions.fs }));
+                    module_config = Json::Object(obj);
+                }
+            }
+        }
         registry
-            .load(module, config.module_config(&name))
+            .load(module, module_config)
             .await
             .map_err(|e| format!("loading in-tree module `{name}`: {e}"))?;
     }
@@ -184,18 +201,28 @@ async fn run(app_dir: &Path, config: Config) -> Result<(), String> {
     // names must be unique (the registry checks, the engine reports first).
     let plugin_files = app::plugin_files(&app::plugin_dirs(app_dir, &config.plugin_paths));
     for path in &plugin_files {
-        let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("plugin");
-        let module = PluginModule::load(path, config.tick_interval_ms(name))
-            .map_err(|e| e.to_string())?;
+        let name = path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("plugin");
+        let module =
+            PluginModule::load(path, config.tick_interval_ms(name)).map_err(|e| e.to_string())?;
         let module_name = module.descriptor().name.clone();
         registry
             .load(Box::new(module), config.module_config(&module_name))
             .await
-            .map_err(|e| format!("loading plugin `{module_name}` from {}: {e}", path.display()))?;
+            .map_err(|e| {
+                format!(
+                    "loading plugin `{module_name}` from {}: {e}",
+                    path.display()
+                )
+            })?;
     }
 
     // 4. Lua runtime + generated namespaces.
-    let runtime = LuaRuntime::start(registry.lua_deps());
+    let mut lua_deps = registry.lua_deps();
+    lua_deps.permissions = config.entry_permissions.clone();
+    let runtime = LuaRuntime::start(lua_deps);
 
     // 5. the application entry point: a module entry is already loaded and
     // running (specification §6.5); a Lua entry is evaluated now.

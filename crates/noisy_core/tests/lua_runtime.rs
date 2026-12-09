@@ -304,7 +304,13 @@ async fn method_calls_work_inside_handlers() {
         .call("gadget", "buzzer", json!({ "count": 1 }), TIMEOUT)
         .await
         .expect("buzzer replies");
-    until(&lua, "return from_handler", |v| v == &json!(true), "handler call").await;
+    until(
+        &lua,
+        "return from_handler",
+        |v| v == &json!(true),
+        "handler call",
+    )
+    .await;
 
     registry.shutdown(TIMEOUT).await;
     runtime.join().expect("lua thread exits cleanly");
@@ -453,4 +459,93 @@ async fn sandbox_removes_io_and_restricts_os() {
     );
 
     runtime.join().expect("lua thread exits cleanly");
+}
+
+// ──────────────────────────── permission gating ────────────────────────────
+
+/// A capability-gated mock module (`fs`-named so `noisy.use` requires the
+/// fs grant).
+struct FsLike;
+
+impl NoisyModule for FsLike {
+    fn descriptor(&self) -> ModuleDescriptor {
+        ModuleDescriptor::new("fs").method("ping")
+    }
+
+    fn start(self: Box<Self>, mut ctx: ModuleContext) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let shutdown = ctx.shutdown.clone();
+            loop {
+                tokio::select! {
+                    Some(cmd) = ctx.commands.recv() => {
+                        let Command::MethodCall(call) = cmd else { continue };
+                        call.reply(Ok(json!({ "pong": true })));
+                    }
+                    _ = shutdown.cancelled() => break,
+                }
+            }
+            ctx.drain().await;
+        })
+    }
+}
+
+async fn harness_with_permissions(
+    permissions: noisy_core::module::Permissions,
+) -> (ModuleRegistry, LuaRuntime, EventStream) {
+    let mut registry = ModuleRegistry::new();
+    registry
+        .load(Box::new(FsLike), json!({}))
+        .await
+        .expect("fs loads");
+    let tap = registry.bus().stream("*", "tap");
+    let mut deps = registry.lua_deps();
+    deps.permissions = Some(permissions);
+    let runtime = LuaRuntime::start(deps);
+    (registry, runtime, tap)
+}
+
+#[tokio::test]
+async fn noisy_use_denies_ungranted_capability_modules() {
+    let permissions = noisy_core::module::Permissions {
+        ..noisy_core::module::Permissions::default()
+    };
+    let (mut registry, runtime, mut tap) = harness_with_permissions(permissions).await;
+    let lua = runtime.handle();
+
+    let err = lua
+        .eval(r#"return noisy.use("fs")"#)
+        .await
+        .expect_err("ungranted fs use must fail");
+    assert!(err.contains("permission"), "unexpected error: {err}");
+
+    registry
+        .call("fs", "ping", json!({}), TIMEOUT)
+        .await
+        .expect("ping replies");
+    let event = next_named(&mut tap, "noisy.permission_denied").await;
+    assert_eq!(event.payload["module"], json!("lua"));
+    assert_eq!(event.payload["capability"], json!("fs"));
+    assert_eq!(event.payload["resource"], json!("module:fs"));
+
+    runtime.join().expect("lua thread exits cleanly");
+    registry.shutdown(TIMEOUT).await;
+}
+
+#[tokio::test]
+async fn noisy_use_allows_granted_capability_modules() {
+    let permissions = noisy_core::module::Permissions {
+        fs: noisy_core::module::FsPermissions {
+            read: vec!["/data".into()],
+            write: Vec::new(),
+        },
+        ..noisy_core::module::Permissions::default()
+    };
+    let (mut registry, runtime, _tap) = harness_with_permissions(permissions).await;
+    let lua = runtime.handle();
+
+    let ok = lua.eval(r#"return noisy.use("fs")"#).await.unwrap();
+    assert_eq!(ok, json!(true));
+
+    runtime.join().expect("lua thread exits cleanly");
+    registry.shutdown(TIMEOUT).await;
 }

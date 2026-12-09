@@ -31,7 +31,8 @@ use glob::glob as glob_iter;
 use inotify::{EventMask, EventOwned, Inotify, WatchDescriptor, WatchMask};
 use noisy_core::error::ModuleError;
 use noisy_core::module::{
-    Command, HostCtx, MethodCall, ModuleContext, ModuleDescriptor, NoisyModule,
+    Command, FsAccess, HostCtx, MethodCall, ModuleContext, ModuleDescriptor, NoisyModule,
+    Permissions,
 };
 use serde_json::{json, Value};
 use std::ffi::{OsStr, OsString};
@@ -83,16 +84,28 @@ impl ActiveWatch {
                 let name = event_name?;
                 let path = self.path.join(name);
                 if mask.intersects(EventMask::CREATE) {
-                    return Some(if is_dir { ("dir_created", path) } else { ("file_created", path) });
+                    return Some(if is_dir {
+                        ("dir_created", path)
+                    } else {
+                        ("file_created", path)
+                    });
                 }
                 if mask.intersects(EventMask::MODIFY) {
                     return Some(("file_modified", path));
                 }
                 if mask.intersects(EventMask::DELETE | EventMask::MOVED_FROM) {
-                    return Some(if is_dir { ("dir_deleted", path) } else { ("file_deleted", path) });
+                    return Some(if is_dir {
+                        ("dir_deleted", path)
+                    } else {
+                        ("file_deleted", path)
+                    });
                 }
                 if mask.intersects(EventMask::MOVED_TO) {
-                    return Some(if is_dir { ("dir_created", path) } else { ("file_created", path) });
+                    return Some(if is_dir {
+                        ("dir_created", path)
+                    } else {
+                        ("file_created", path)
+                    });
                 }
                 None
             }
@@ -137,22 +150,33 @@ enum WatchCmd {
 }
 
 /// Serves one method call (the synchronous filesystem surface). Watching
-/// goes through the command channel to the watcher task.
-async fn serve(call: &MethodCall, cmds: &mpsc::Sender<WatchCmd>) -> Result<Value, ModuleError> {
+/// goes through the command channel to the watcher task. `grants` is the
+/// declared permission section: `None` means unrestricted, `Some` means
+/// deny-by-default prefix checks on every path (specification §6.2).
+async fn serve(
+    call: &MethodCall,
+    cmds: &mpsc::Sender<WatchCmd>,
+    grants: Option<&Permissions>,
+    host: &HostCtx,
+) -> Result<Value, ModuleError> {
     let params = call.params().clone();
     match call.method() {
         "read" => {
             let path = expect_path(&params, call)?;
-            let bytes =
-                tokio::fs::read(&path).await.map_err(read_failed(&path, call.method()))?;
+            check(grants, host, FsAccess::Read, &path).await?;
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(read_failed(&path, call.method()))?;
             String::from_utf8(bytes)
                 .map(Value::String)
                 .map_err(|_| non_utf8_content(call))
         }
         "read_bytes" => {
             let path = expect_path(&params, call)?;
-            let bytes =
-                tokio::fs::read(&path).await.map_err(read_failed(&path, call.method()))?;
+            check(grants, host, FsAccess::Read, &path).await?;
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(read_failed(&path, call.method()))?;
             Ok(match String::from_utf8(bytes) {
                 Ok(text) => Value::String(text),
                 Err(err) => binary_convention(err.into_bytes()),
@@ -160,6 +184,7 @@ async fn serve(call: &MethodCall, cmds: &mpsc::Sender<WatchCmd>) -> Result<Value
         }
         "write" | "append" => {
             let path = expect_path(&params, call)?;
+            check(grants, host, FsAccess::Write, &path).await?;
             let content = decode_content(params.get("content"), call)?;
             if call.method() == "write" {
                 tokio::fs::write(&path, &content)
@@ -180,8 +205,10 @@ async fn serve(call: &MethodCall, cmds: &mpsc::Sender<WatchCmd>) -> Result<Value
         }
         "delete" => {
             let path = expect_path(&params, call)?;
-            let meta =
-                tokio::fs::metadata(&path).await.map_err(read_failed(&path, call.method()))?;
+            check(grants, host, FsAccess::Write, &path).await?;
+            let meta = tokio::fs::metadata(&path)
+                .await
+                .map_err(read_failed(&path, call.method()))?;
             if meta.is_dir() {
                 tokio::fs::remove_dir_all(&path)
                     .await
@@ -195,14 +222,21 @@ async fn serve(call: &MethodCall, cmds: &mpsc::Sender<WatchCmd>) -> Result<Value
         }
         "exists" => {
             let path = expect_path(&params, call)?;
+            check(grants, host, FsAccess::Read, &path).await?;
             Ok(json!(tokio::fs::symlink_metadata(&path).await.is_ok()))
         }
         "list" => {
             let path = expect_path(&params, call)?;
+            check(grants, host, FsAccess::Read, &path).await?;
             let mut names = Vec::new();
-            let mut dir =
-                tokio::fs::read_dir(&path).await.map_err(read_failed(&path, call.method()))?;
-            while let Some(entry) = dir.next_entry().await.map_err(read_failed(&path, call.method()))? {
+            let mut dir = tokio::fs::read_dir(&path)
+                .await
+                .map_err(read_failed(&path, call.method()))?;
+            while let Some(entry) = dir
+                .next_entry()
+                .await
+                .map_err(read_failed(&path, call.method()))?
+            {
                 names.push(entry.file_name().to_string_lossy().into_owned());
             }
             names.sort();
@@ -210,6 +244,7 @@ async fn serve(call: &MethodCall, cmds: &mpsc::Sender<WatchCmd>) -> Result<Value
         }
         "mkdir" => {
             let path = expect_path(&params, call)?;
+            check(grants, host, FsAccess::Write, &path).await?;
             tokio::fs::create_dir_all(&path)
                 .await
                 .map_err(write_failed(&path, call.method()))?;
@@ -221,6 +256,11 @@ async fn serve(call: &MethodCall, cmds: &mpsc::Sender<WatchCmd>) -> Result<Value
                 return Err(bad_param(call, "`src` and `dst` must be strings"));
             };
             let dst = PathBuf::from(dst);
+            check(grants, host, FsAccess::Read, &src).await?;
+            // Renaming out of a directory destroys content there, so
+            // `move` is a write to the source as well as the destination.
+            check(grants, host, FsAccess::Write, &src).await?;
+            check(grants, host, FsAccess::Write, &dst).await?;
             if call.method() == "move" {
                 tokio::fs::rename(&src, &dst).await.map_err(|err| {
                     ModuleError::failed(
@@ -241,8 +281,10 @@ async fn serve(call: &MethodCall, cmds: &mpsc::Sender<WatchCmd>) -> Result<Value
         }
         "stat" => {
             let path = expect_path(&params, call)?;
-            let meta =
-                tokio::fs::metadata(&path).await.map_err(read_failed(&path, call.method()))?;
+            check(grants, host, FsAccess::Read, &path).await?;
+            let meta = tokio::fs::metadata(&path)
+                .await
+                .map_err(read_failed(&path, call.method()))?;
             Ok(json!({
                 "size": meta.len(),
                 "modified": meta
@@ -259,6 +301,24 @@ async fn serve(call: &MethodCall, cmds: &mpsc::Sender<WatchCmd>) -> Result<Value
             let Some(pattern) = params["pattern"].as_str() else {
                 return Err(bad_param(call, "`pattern` must be a string"));
             };
+            // A restricted caller cannot glob relative patterns: a pattern
+            // like `../*` normalizes to an empty base that matches
+            // everything, so require an absolute pattern when grants apply.
+            if grants.is_some() && !Path::new(pattern).is_absolute() {
+                host.emit_permission_denied("fs.read", pattern);
+                return Err(ModuleError::permission_denied(
+                    "fs",
+                    "fs.read",
+                    pattern.to_string(),
+                ));
+            }
+            check(
+                grants,
+                host,
+                FsAccess::Read,
+                &PathBuf::from(glob_base(pattern)),
+            )
+            .await?;
             let mut paths = Vec::new();
             let matches = glob_iter(pattern)
                 .map_err(|err| ModuleError::failed("fs", format!("fs.glob: {err}")))?;
@@ -270,12 +330,18 @@ async fn serve(call: &MethodCall, cmds: &mpsc::Sender<WatchCmd>) -> Result<Value
                     }
                 }
             }
+            // Post-filter: brace/character classes after the checked base
+            // can produce matches outside it; only granted paths are kept.
+            if let Some(permissions) = grants {
+                paths.retain(|path| permissions.fs_allows(FsAccess::Read, Path::new(path)));
+            }
             paths.sort();
             Ok(json!(paths))
         }
         "watch" | "unwatch" => {
             let path = expect_path(&params, call)?;
             if call.method() == "watch" {
+                check(grants, host, FsAccess::Read, &path).await?;
                 let (ack, ack_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
                 cmds.send(WatchCmd::Add { path, ack })
                     .await
@@ -295,6 +361,69 @@ async fn serve(call: &MethodCall, cmds: &mpsc::Sender<WatchCmd>) -> Result<Value
         }
         other => Err(ModuleError::unknown_method("fs", other)),
     }
+}
+
+// ───────────────────── permission enforcement (specification §6.2)
+
+/// Deny-by-default check: `None` grants pass; otherwise the path must fall
+/// under a declared prefix, or the call fails with a typed
+/// [`ModuleError::PermissionDenied`] and a `noisy.permission_denied` bus
+/// event.
+async fn check(
+    grants: Option<&Permissions>,
+    host: &HostCtx,
+    access: FsAccess,
+    path: &Path,
+) -> Result<(), ModuleError> {
+    let Some(permissions) = grants else {
+        return Ok(());
+    };
+    let capability = match access {
+        FsAccess::Read => "fs.read",
+        FsAccess::Write => "fs.write",
+    };
+    let resource = path.display().to_string();
+    // Symlink resolution: the lexical prefix check alone admits paths that
+    // traverse a symlink out of the granted prefix. Canonicalize the
+    // deepest existing ancestor (following symlinks) and check the real
+    // target; the non-existing tail is appended lexically.
+    let resolved = resolve_real(path).await;
+    if permissions.fs_allows(access, &resolved) {
+        return Ok(());
+    }
+    host.emit_permission_denied(capability, &resource);
+    Err(ModuleError::permission_denied("fs", capability, resource))
+}
+
+/// Resolves symlinks in `path` for the permission check: canonicalizes the
+/// deepest existing ancestor and appends the non-existing tail lexically.
+/// Falls back to the unmodified path when nothing up to the root exists.
+async fn resolve_real(path: &Path) -> PathBuf {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(real) = tokio::fs::canonicalize(&current).await {
+            let mut resolved = real;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                tail.push(name.to_os_string());
+                current = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// The portion of a glob pattern before the first wildcard, as a plain
+/// prefix path for the permission check.
+fn glob_base(pattern: &str) -> &str {
+    let end = pattern.find(['*', '?', '[']).unwrap_or(pattern.len());
+    &pattern[..end]
 }
 
 // ───────────────────── parameter plumbing
@@ -348,7 +477,10 @@ fn decode_content(content: Option<&Value>, call: &MethodCall) -> Result<Vec<u8>,
         {
             use base64::Engine as _;
             let data = fields["data"].as_str().ok_or_else(|| {
-                bad_param(call, "`data` must be a base64 string when encoding is given")
+                bad_param(
+                    call,
+                    "`data` must be a base64 string when encoding is given",
+                )
             })?;
             base64::engine::general_purpose::STANDARD
                 .decode(data)
@@ -404,11 +536,13 @@ impl NoisyModule for FsModule {
     }
 
     fn start(self: Box<Self>, ctx: ModuleContext) -> JoinHandle<()> {
+        let permissions = ctx.permissions().cloned();
         let ModuleContext {
             mut commands,
             host,
             shutdown,
             config: _,
+            ..
         } = ctx;
         tokio::spawn(async move {
             // The watcher owns the inotify instance and the watch
@@ -421,7 +555,7 @@ impl NoisyModule for FsModule {
                     _ = shutdown.cancelled() => break,
                     cmd = commands.recv() => match cmd {
                         Some(Command::MethodCall(call)) => {
-                            let reply = serve(&call, &cmds).await;
+                            let reply = serve(&call, &cmds, permissions.as_ref(), &host).await;
                             call.reply(reply);
                         }
                         // The fs module issues no async calls; the watcher
@@ -456,16 +590,15 @@ async fn run_watcher(mut cmds: mpsc::Receiver<WatchCmd>, host: HostCtx) {
     // SAFETY: the inotify fd comes from `inotify_init1`, is owned for the
     // watcher's whole lifetime, and is never replaced or closed while the
     // `AsyncFd` registration holds it (tokio #8587 contract).
-    let mut evented = match unsafe {
-        AsyncFd::register_with_interest(inotify, tokio::io::Interest::READABLE)
-    } {
-        Ok(evented) => evented,
-        Err(err) => {
-            tracing::error!(error = %err, "fs watcher: AsyncFd registration failed");
-            fail_pending(&mut cmds).await;
-            return;
-        }
-    };
+    let mut evented =
+        match unsafe { AsyncFd::register_with_interest(inotify, tokio::io::Interest::READABLE) } {
+            Ok(evented) => evented,
+            Err(err) => {
+                tracing::error!(error = %err, "fs watcher: AsyncFd registration failed");
+                fail_pending(&mut cmds).await;
+                return;
+            }
+        };
     let mut watches: Vec<ActiveWatch> = Vec::new();
     let mut buffer = [0u8; 4096];
 
@@ -539,7 +672,13 @@ fn add_watch(
             .parent()
             .map(PathBuf::from)
             .ok_or_else(|| format!("fs.watch: {} has no parent", requested.display()))?;
-        (root, WatchTarget::File { name, path: path.clone() })
+        (
+            root,
+            WatchTarget::File {
+                name,
+                path: path.clone(),
+            },
+        )
     };
 
     let wd = evented
@@ -624,8 +763,20 @@ mod tests {
         let descriptor = FsModule::new().descriptor();
         descriptor.validate().expect("valid descriptor");
         for method in [
-            "read", "read_bytes", "write", "append", "delete", "exists", "list", "mkdir",
-            "move", "copy", "stat", "glob", "watch", "unwatch",
+            "read",
+            "read_bytes",
+            "write",
+            "append",
+            "delete",
+            "exists",
+            "list",
+            "mkdir",
+            "move",
+            "copy",
+            "stat",
+            "glob",
+            "watch",
+            "unwatch",
         ] {
             assert!(descriptor.method_decl(method).is_some(), "{method}");
         }

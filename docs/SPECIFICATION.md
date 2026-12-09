@@ -810,6 +810,63 @@ names a module as the entry point. The engine loads it, calls start, and
 lets it wire reactions and make calls like any module. A Lua `app.lua` and a
 module app can coexist on the same bus.
 
+### 6.6 Capability-Based Permissions
+
+Every host-touching operation is permission-gated at the module boundary
+(deny-by-default). A module declares its host-resource needs in the
+descriptor's `permissions` section; a declared section means only the
+listed grants are allowed — an undeclared section (`None`) means
+unrestricted host access, reserved for the trusted in-tree modules.
+
+```jsonc
+{
+  "name": "notes",
+  "version": "0.1.0",
+  "permissions": {
+    "fs":    { "read": ["/data"], "write": ["/data/notes"] },
+    "net":   { "hosts": ["example.com"], "ports": [443] },
+    "process": false,
+    "timer": true,
+    "crypto": true
+  }
+}
+```
+
+Enforcement rules:
+
+- **fs**: every path is checked after lexical normalization (which defeats
+  `..` traversal) and symlink resolution: the deepest existing ancestor of
+  the path is canonicalized (following symlinks), so a link pointing
+  outside a granted prefix is judged by its real target. Reads (read,
+  read_bytes, exists, list, stat, glob, watch) must fall under a `fs.read`
+  prefix, writes (write, append, delete, mkdir, move, copy) under a
+  `fs.write` prefix; `move` additionally requires write on the source (a
+  rename out of a directory destroys content there). A read grant never
+  implies a write grant and vice versa. Glob patterns must be absolute
+  when grants apply, and matches outside the granted prefixes are
+  filtered out. TOCTOU races between the check and the syscall remain a
+  known limitation.
+- **net / process** (planned modules): host/port and argv checks at the
+  module boundary against the same grant shape.
+- **Lua**: a script's grants come from `[entry.permissions]` in
+  `engine.toml`. `noisy.use("fs")` without a covering `fs` grant fails
+  with a hard typed error, and the entry's fs grants are also installed
+  as the fs module's effective grants (unless an explicit `[fs]
+  permissions` override says otherwise), so the path checks apply to
+  script calls too.
+- **Config override**: `engine.toml` may replace a module's declared grants
+  with a `permissions` key in the module's own section
+  (`[<module>] permissions = { ... }`) — explicit user trust.
+- Every denial emits `noisy.permission_denied` on the bus with
+  `{ module, capability, resource }` and surfaces as the typed
+  `ModuleError::PermissionDenied`.
+
+Out of scope for v0.1.x: runtime user-prompt flows, per-call quotas, and
+out-of-process containment. Enforcement is per module of record: a
+module's grants are self-declared and one module can call another, so the
+model is least-privilege hygiene between the engine and its modules, not
+a confinement boundary between mutually distrusting modules.
+
 ---
 
 ## 7. Dependency Governance

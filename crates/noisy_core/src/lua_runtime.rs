@@ -29,9 +29,9 @@
 
 use crate::bus::{event_matches, EventBus, NoisyEvent};
 use crate::callback::{CallbackEnvelope, CallbackToken};
-use crate::module::{HostCtx, MethodDecl, ModuleDescriptor};
+use crate::module::{HostCtx, MethodDecl, ModuleDescriptor, Permissions};
 use mlua::{Function, Lua, LuaOptions, MultiValue, StdLib, Table, Thread, Value as LuaValue};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -99,6 +99,9 @@ pub struct LuaDeps {
     /// other entry are delivered through it. Filled by `LuaRuntime::start`
     /// before the dispatch thread sees these deps.
     pub jobs: mpsc::Sender<LuaJob>,
+    /// The entry script's declared grants (specification §6.2); `None` —
+    /// the default — means unrestricted `noisy.use`.
+    pub permissions: Option<Permissions>,
 }
 
 impl LuaDeps {
@@ -120,6 +123,7 @@ impl LuaDeps {
             stdlib: BTreeMap::new(),
             script_roots: Vec::new(),
             jobs,
+            permissions: None,
         }
     }
 }
@@ -128,9 +132,12 @@ impl LuaDeps {
 /// §5.1). Contents grow in Phase 6; the loader mechanism is the Phase 2
 /// deliverable.
 pub fn embedded_stdlib() -> BTreeMap<String, String> {
-    [("util".to_string(), include_str!("../lua/util.lua").to_string())]
-        .into_iter()
-        .collect()
+    [(
+        "util".to_string(),
+        include_str!("../lua/util.lua").to_string(),
+    )]
+    .into_iter()
+    .collect()
 }
 
 /// Cloneable handle to the dispatch thread.
@@ -141,7 +148,11 @@ pub struct LuaHandle {
 
 impl LuaHandle {
     /// Queues a script evaluation and awaits its completion.
-    pub async fn run_source(&self, name: impl Into<String>, source: impl Into<String>) -> Result<(), String> {
+    pub async fn run_source(
+        &self,
+        name: impl Into<String>,
+        source: impl Into<String>,
+    ) -> Result<(), String> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(LuaJob::RunSource {
@@ -151,7 +162,8 @@ impl LuaHandle {
             })
             .await
             .map_err(|_| "lua dispatch thread is gone".to_string())?;
-        rx.await.map_err(|_| "lua dispatch thread is gone".to_string())?
+        rx.await
+            .map_err(|_| "lua dispatch thread is gone".to_string())?
     }
 
     /// Reads and evaluates a script file on the Lua thread.
@@ -161,8 +173,8 @@ impl LuaHandle {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "script".into());
-        let source = std::fs::read_to_string(&path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let source =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         self.run_source(name, source).await
     }
 
@@ -177,7 +189,8 @@ impl LuaHandle {
             })
             .await
             .map_err(|_| "lua dispatch thread is gone".to_string())?;
-        rx.await.map_err(|_| "lua dispatch thread is gone".to_string())?
+        rx.await
+            .map_err(|_| "lua dispatch thread is gone".to_string())?
     }
 
     /// Queues a hot-reload request (Phase 9).
@@ -331,7 +344,13 @@ type Shared = Rc<RefCell<Inner>>;
 
 fn dispatch_loop(deps: LuaDeps, rx: mpsc::Receiver<LuaJob>, rt: Handle) {
     let lua = match Lua::new_with(
-        StdLib::COROUTINE | StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH | StdLib::PACKAGE | StdLib::OS,
+        StdLib::COROUTINE
+            | StdLib::TABLE
+            | StdLib::STRING
+            | StdLib::UTF8
+            | StdLib::MATH
+            | StdLib::PACKAGE
+            | StdLib::OS,
         LuaOptions::default(),
     ) {
         Ok(lua) => lua,
@@ -380,11 +399,17 @@ fn dispatch_loop(deps: LuaDeps, rx: mpsc::Receiver<LuaJob>, rt: Handle) {
     let mut rx = rx;
     loop {
         guard.assert_owner();
-        let Some(job) = rt.block_on(rx.recv()) else { break };
+        let Some(job) = rt.block_on(rx.recv()) else {
+            break;
+        };
         match job {
             LuaJob::BusEvent(event) => dispatch_event(&lua, &state, &deps.bus, &event),
             LuaJob::InvokeCallback(envelope) => invoke_token(&lua, &state, &deps.bus, envelope),
-            LuaJob::RunSource { name, source, reply } => {
+            LuaJob::RunSource {
+                name,
+                source,
+                reply,
+            } => {
                 let result = run_source(&lua, &state, &deps.bus, &name, &source);
                 if let Some(reply) = reply {
                     let _ = reply.send(result);
@@ -393,8 +418,12 @@ fn dispatch_loop(deps: LuaDeps, rx: mpsc::Receiver<LuaJob>, rt: Handle) {
             LuaJob::ReloadScript { path } => {
                 // Hot reload arrives in Phase 9; the job shape is already
                 // part of the inbox contract.
-                emit_script_error(&deps.bus, &path.to_string_lossy(), 0,
-                    "hot reload is not implemented until Phase 9");
+                emit_script_error(
+                    &deps.bus,
+                    &path.to_string_lossy(),
+                    0,
+                    "hot reload is not implemented until Phase 9",
+                );
             }
             LuaJob::Eval { code, reply } => {
                 let result = eval_chunk(&lua, &code);
@@ -415,7 +444,15 @@ fn sandbox_stdlib(lua: &Lua) -> Result<(), mlua::Error> {
     globals.raw_set("loadfile", LuaValue::Nil)?;
 
     let os: Table = globals.raw_get("os")?;
-    for name in ["execute", "exit", "getenv", "remove", "rename", "setlocale", "tmpname"] {
+    for name in [
+        "execute",
+        "exit",
+        "getenv",
+        "remove",
+        "rename",
+        "setlocale",
+        "tmpname",
+    ] {
         os.raw_set(name, LuaValue::Nil)?;
     }
     Ok(())
@@ -431,13 +468,9 @@ fn install_noisy(lua: &Lua, state: &Shared, deps: &LuaDeps) -> Result<(), mlua::
             let mut inner = state.borrow_mut();
             let id = inner.next_subscription;
             inner.next_subscription += 1;
-            inner.subscriptions.insert(
-                id,
-                Subscription {
-                    pattern,
-                    handler,
-                },
-            );
+            inner
+                .subscriptions
+                .insert(id, Subscription { pattern, handler });
             Ok(id)
         })?;
         table.set("on", on)?;
@@ -469,6 +502,8 @@ fn install_noisy(lua: &Lua, state: &Shared, deps: &LuaDeps) -> Result<(), mlua::
     }
 
     {
+        let bus = deps.bus.clone();
+        let grants = deps.permissions.clone();
         let state = state.clone();
         let loaded: Vec<String> = deps.descriptors.iter().map(|d| d.name.clone()).collect();
         // noisy.use("serial", "net", ...) — variadic module names
@@ -498,6 +533,28 @@ fn install_noisy(lua: &Lua, state: &Shared, deps: &LuaDeps) -> Result<(), mlua::
                         "noisy.use: module `{name}` is not loaded (available: {})",
                         loaded.join(", ")
                     )));
+                }
+                // Deny-by-default gating (specification §6.2): when the
+                // entry script declares permissions, host-touching modules
+                // need a covering capability grant.
+                if let Some(permissions) = &grants {
+                    if let Some(capability) = Permissions::required_capability(name) {
+                        if !permissions.grants(capability) {
+                            bus.emit(NoisyEvent::new(
+                                "noisy",
+                                "permission_denied",
+                                json!({
+                                    "module": "lua",
+                                    "capability": capability,
+                                    "resource": format!("module:{name}"),
+                                }),
+                            ));
+                            return Err(mlua::Error::external(format!(
+                                "noisy.use: module `{name}` requires the `{capability}` permission, \
+                                 which is not granted to this script"
+                            )));
+                        }
+                    }
                 }
                 inner.used.insert(name.clone());
             }
@@ -559,7 +616,9 @@ fn install_namespace(
         if descriptor.name == "timer" && decl.name == "sleep" {
             let park = make_sleep_park(lua, state, host, rt.clone(), jobs.clone())?;
             let factory: Function = lua
-                .load("return function(park) return function(ms) park(ms) coroutine.yield() end end")
+                .load(
+                    "return function(park) return function(ms) park(ms) coroutine.yield() end end",
+                )
                 .set_name("timer.sleep")
                 .eval()?;
             let sleep = factory.call::<Function>(park)?;
@@ -654,12 +713,8 @@ fn make_method_function(
             params.insert(param.clone(), json);
         }
 
-        let call = rt.block_on(host.call(
-            &module,
-            &decl.name,
-            Value::Object(params),
-            LUA_CALL_TIMEOUT,
-        ));
+        let call =
+            rt.block_on(host.call(&module, &decl.name, Value::Object(params), LUA_CALL_TIMEOUT));
 
         match call {
             Ok(reply) => Ok(json_to_lua(lua, &reply)?),
@@ -699,8 +754,9 @@ fn install_require(lua: &Lua, deps: &LuaDeps) -> Result<(), mlua::Error> {
             }
             match path {
                 Some(path) => {
-                    let source = std::fs::read_to_string(&path)
-                        .map_err(|err| mlua::Error::external(format!("{}: {err}", path.display())))?;
+                    let source = std::fs::read_to_string(&path).map_err(|err| {
+                        mlua::Error::external(format!("{}: {err}", path.display()))
+                    })?;
                     (path.to_string_lossy().to_string(), source)
                 }
                 None => {
@@ -808,7 +864,13 @@ fn invoke_token(lua: &Lua, state: &Shared, bus: &EventBus, envelope: CallbackEnv
     }
 }
 
-fn run_source(lua: &Lua, state: &Shared, bus: &EventBus, name: &str, source: &str) -> Result<(), String> {
+fn run_source(
+    lua: &Lua,
+    state: &Shared,
+    bus: &EventBus,
+    name: &str,
+    source: &str,
+) -> Result<(), String> {
     state.borrow_mut().current_chunk = Some(name.to_string());
     let result = lua
         .load(source)
@@ -838,7 +900,11 @@ fn run_source(lua: &Lua, state: &Shared, bus: &EventBus, name: &str, source: &st
 /// same sandbox a runtime thread would use, validation only.
 pub fn check_script(source: &str, name: &str) -> Result<(), String> {
     let lua = Lua::new_with(
-        StdLib::COROUTINE | StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH
+        StdLib::COROUTINE
+            | StdLib::TABLE
+            | StdLib::STRING
+            | StdLib::UTF8
+            | StdLib::MATH
             | StdLib::PACKAGE,
         LuaOptions::default(),
     )
@@ -853,7 +919,8 @@ pub fn check_script(source: &str, name: &str) -> Result<(), String> {
         })
 }
 
-fn eval_chunk(lua: &Lua, code: &str) -> Result<Value, String> {    let value: LuaValue = lua
+fn eval_chunk(lua: &Lua, code: &str) -> Result<Value, String> {
+    let value: LuaValue = lua
         .load(code)
         .set_name("eval")
         .eval()
@@ -863,12 +930,16 @@ fn eval_chunk(lua: &Lua, code: &str) -> Result<Value, String> {    let value: Lu
 
 fn event_to_table(lua: &Lua, event: &NoisyEvent) -> Table {
     let table = lua.create_table().expect("table allocation");
-    table.set("source", event.source.as_str()).expect("set source");
+    table
+        .set("source", event.source.as_str())
+        .expect("set source");
     table.set("kind", event.kind.as_str()).expect("set kind");
     table.set("name", event.name.as_str()).expect("set name");
     let payload = json_to_lua(lua, &event.payload).expect("payload conversion");
     table.set("payload", payload).expect("set payload");
-    table.set("timestamp", event.timestamp).expect("set timestamp");
+    table
+        .set("timestamp", event.timestamp)
+        .expect("set timestamp");
     table
 }
 
@@ -949,10 +1020,7 @@ pub fn lua_to_json(value: LuaValue) -> Result<Value, String> {
                         Key::Str(s.to_str().map_err(|_| "non-UTF-8 table key")?.to_string())
                     }
                     other => {
-                        return Err(format!(
-                            "unsupported table key type: {}",
-                            other.type_name()
-                        ))
+                        return Err(format!("unsupported table key type: {}", other.type_name()))
                     }
                 };
                 entries.push((key, json));
@@ -977,9 +1045,7 @@ pub fn lua_to_json(value: LuaValue) -> Result<Value, String> {
                 if !sequential {
                     return Err("integer table keys must form the sequence 1..=n".to_string());
                 }
-                return Ok(Value::Array(
-                    indexed.into_iter().map(|(_, v)| v).collect(),
-                ));
+                return Ok(Value::Array(indexed.into_iter().map(|(_, v)| v).collect()));
             }
             if entries.iter().all(|(k, _)| matches!(k, Key::Str(_))) {
                 let map: Map<String, Value> = entries
@@ -993,9 +1059,9 @@ pub fn lua_to_json(value: LuaValue) -> Result<Value, String> {
             }
             Err("mixed table keys are not convertible".to_string())
         }
-        LuaValue::Function(_) => Err(
-            "function values must be passed as the trailing callback parameter".to_string(),
-        ),
+        LuaValue::Function(_) => {
+            Err("function values must be passed as the trailing callback parameter".to_string())
+        }
         other => Err(format!(
             "unsupported Lua value of type {}",
             other.type_name()
@@ -1004,7 +1070,8 @@ pub fn lua_to_json(value: LuaValue) -> Result<Value, String> {
 }
 
 /// Converts JSON into a Lua value at the language boundary.
-pub fn json_to_lua(lua: &Lua, json: &Value) -> Result<LuaValue, mlua::Error> {    let value = match json {
+pub fn json_to_lua(lua: &Lua, json: &Value) -> Result<LuaValue, mlua::Error> {
+    let value = match json {
         Value::Null => LuaValue::Nil,
         Value::Bool(b) => LuaValue::Boolean(*b),
         Value::Number(n) => {
@@ -1056,7 +1123,11 @@ mod tests {
         );
         assert_eq!(
             split_script_error(&err),
-            ("app.lua".to_string(), 12, "attempt to index a nil value".to_string())
+            (
+                "app.lua".to_string(),
+                12,
+                "attempt to index a nil value".to_string()
+            )
         );
 
         let err = mlua::Error::external("plain failure");
