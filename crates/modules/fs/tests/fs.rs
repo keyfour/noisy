@@ -695,3 +695,180 @@ async fn empty_declared_section_denies_everything() {
 
     registry.shutdown(SHUTDOWN_TIMEOUT).await;
 }
+
+/// Symlink traversal must not escape the grant prefix: a symlink inside a
+/// granted read prefix pointing outside (here `/etc/passwd`) is judged by
+/// its real target and denied.
+#[tokio::test(flavor = "multi_thread")]
+async fn symlink_escape_is_denied() {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fs-perm-symlink-read");
+    let (mut registry, base, _rx) = boot_with_permissions(
+        "fs-perm-symlink-read",
+        json!({ "fs": { "read": [base.to_string_lossy()], "write": [base.to_string_lossy()] } }),
+    )
+    .await;
+
+    std::os::unix::fs::symlink("/etc/passwd", base.join("escape")).expect("symlink created");
+    let err = denied(
+        registry
+            .call(
+                "fs",
+                "read",
+                json!({ "path": base.join("escape").to_string_lossy() }),
+                REGULAR_TIMEOUT,
+            )
+            .await,
+    );
+    assert!(
+        matches!(err, noisy_core::ModuleError::PermissionDenied { .. }),
+        "{err:?}"
+    );
+
+    registry.shutdown(SHUTDOWN_TIMEOUT).await;
+}
+
+/// A symlink created inside a granted write prefix but pointing outside it
+/// must not become a write primitive: writing through it is denied.
+#[tokio::test(flavor = "multi_thread")]
+async fn write_through_symlink_escape_is_denied() {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fs-perm-symlink-write");
+    let (mut registry, base, _rx) = boot_with_permissions(
+        "fs-perm-symlink-write",
+        json!({ "fs": { "read": [base.to_string_lossy()], "write": [base.to_string_lossy()] } }),
+    )
+    .await;
+
+    let escape_dir = base.parent().unwrap().join("fs-perm-symlink-outside");
+    let _ = std::fs::remove_dir_all(&escape_dir);
+    std::fs::create_dir_all(&escape_dir).expect("outside dir created");
+    std::os::unix::fs::symlink(&escape_dir, base.join("out")).expect("symlink created");
+
+    let err = denied(
+        registry
+            .call(
+                "fs",
+                "write",
+                json!({
+                    "path": base.join("out").join("pwned.txt").to_string_lossy(),
+                    "content": "no",
+                }),
+                REGULAR_TIMEOUT,
+            )
+            .await,
+    );
+    assert!(
+        matches!(err, noisy_core::ModuleError::PermissionDenied { .. }),
+        "{err:?}"
+    );
+    assert!(!escape_dir.join("pwned.txt").exists(), "nothing written");
+
+    registry.shutdown(SHUTDOWN_TIMEOUT).await;
+}
+
+/// `fs.move` destroys the content at the source, so it requires write
+/// access there: read-only on the source denies the move.
+#[tokio::test(flavor = "multi_thread")]
+async fn move_requires_write_on_source() {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fs-perm-move-src");
+    let (mut registry, base, _rx) = boot_with_permissions(
+        "fs-perm-move-src",
+        json!({
+            "fs": {
+                "read": [base.to_string_lossy()],
+                "write": [base.join("out").to_string_lossy()],
+            }
+        }),
+    )
+    .await;
+
+    let src = base.join("secret.txt");
+    std::fs::write(&src, "keep").expect("source written");
+    let err = denied(
+        registry
+            .call(
+                "fs",
+                "move",
+                json!({
+                    "src": src.to_string_lossy(),
+                    "dst": base.join("out").join("secret.txt").to_string_lossy(),
+                }),
+                REGULAR_TIMEOUT,
+            )
+            .await,
+    );
+    assert!(
+        matches!(err, noisy_core::ModuleError::PermissionDenied { .. }),
+        "{err:?}"
+    );
+    assert!(src.exists(), "source untouched");
+    assert!(!base.join("out").join("secret.txt").exists());
+
+    // With write on the source too, the move succeeds.
+    let base2 = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fs-perm-move-src-2");
+    let _ = std::fs::remove_dir_all(&base2);
+    std::fs::create_dir_all(&base2).expect("fixture base created");
+    let (mut registry2, _base2, _rx) = boot_with_permissions(
+        "fs-perm-move-src-2b",
+        json!({ "fs": { "read": [base2.to_string_lossy()], "write": [base2.to_string_lossy()] } }),
+    )
+    .await;
+    std::fs::write(base2.join("a.txt"), "x").expect("written");
+    let moved = registry2
+        .call(
+            "fs",
+            "move",
+            json!({
+                "src": base2.join("a.txt").to_string_lossy(),
+                "dst": base2.join("b.txt").to_string_lossy(),
+            }),
+            REGULAR_TIMEOUT,
+        )
+        .await;
+    assert!(moved.is_ok(), "{moved:?}");
+    assert!(!base2.join("a.txt").exists());
+    assert!(base2.join("b.txt").exists());
+
+    registry.shutdown(SHUTDOWN_TIMEOUT).await;
+    registry2.shutdown(SHUTDOWN_TIMEOUT).await;
+}
+
+/// With grants applied, relative glob patterns are denied and matches
+/// outside the granted prefixes are filtered out of the results.
+#[tokio::test(flavor = "multi_thread")]
+async fn glob_under_grants_is_absolute_and_filtered() {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fs-perm-glob");
+    let (mut registry, base, _rx) = boot_with_permissions(
+        "fs-perm-glob",
+        json!({ "fs": { "read": [base.to_string_lossy()], "write": [base.to_string_lossy()] } }),
+    )
+    .await;
+
+    std::fs::write(base.join("hit.txt"), "x").expect("written");
+
+    let err = denied(
+        registry
+            .call("fs", "glob", json!({ "pattern": "*.txt" }), REGULAR_TIMEOUT)
+            .await,
+    );
+    assert!(
+        matches!(err, noisy_core::ModuleError::PermissionDenied { .. }),
+        "{err:?}"
+    );
+
+    let matches = registry
+        .call(
+            "fs",
+            "glob",
+            json!({ "pattern": format!("{}/**/*.txt", base.display()) }),
+            REGULAR_TIMEOUT,
+        )
+        .await
+        .expect("granted glob succeeds");
+    assert_eq!(
+        matches,
+        json!([base.join("hit.txt").to_string_lossy().into_owned()]),
+        "only granted matches are returned"
+    );
+
+    registry.shutdown(SHUTDOWN_TIMEOUT).await;
+}

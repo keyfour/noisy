@@ -293,6 +293,8 @@ impl Permissions {
     }
 
     /// Whether the declared grants cover `capability` (specification §6.2).
+    /// Unknown capabilities are denied: a capability added later must not
+    /// become silently unrestricted for existing configs.
     pub fn grants(&self, capability: &str) -> bool {
         match capability {
             "fs" => !self.fs.read.is_empty() || !self.fs.write.is_empty(),
@@ -300,7 +302,7 @@ impl Permissions {
             "process" => self.process,
             "timer" => self.timer,
             "crypto" => self.crypto,
-            _ => true,
+            _ => false,
         }
     }
 
@@ -723,7 +725,7 @@ mod tests {
         assert!(permissions.grants("timer"));
         assert!(!permissions.grants("net"));
         assert!(!permissions.grants("crypto"));
-        assert!(permissions.grants("anything-else"));
+        assert!(!permissions.grants("anything-else"));
     }
 
     #[test]

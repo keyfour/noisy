@@ -163,7 +163,7 @@ async fn serve(
     match call.method() {
         "read" => {
             let path = expect_path(&params, call)?;
-            check(grants, host, FsAccess::Read, &path)?;
+            check(grants, host, FsAccess::Read, &path).await?;
             let bytes = tokio::fs::read(&path)
                 .await
                 .map_err(read_failed(&path, call.method()))?;
@@ -173,7 +173,7 @@ async fn serve(
         }
         "read_bytes" => {
             let path = expect_path(&params, call)?;
-            check(grants, host, FsAccess::Read, &path)?;
+            check(grants, host, FsAccess::Read, &path).await?;
             let bytes = tokio::fs::read(&path)
                 .await
                 .map_err(read_failed(&path, call.method()))?;
@@ -184,7 +184,7 @@ async fn serve(
         }
         "write" | "append" => {
             let path = expect_path(&params, call)?;
-            check(grants, host, FsAccess::Write, &path)?;
+            check(grants, host, FsAccess::Write, &path).await?;
             let content = decode_content(params.get("content"), call)?;
             if call.method() == "write" {
                 tokio::fs::write(&path, &content)
@@ -205,7 +205,7 @@ async fn serve(
         }
         "delete" => {
             let path = expect_path(&params, call)?;
-            check(grants, host, FsAccess::Write, &path)?;
+            check(grants, host, FsAccess::Write, &path).await?;
             let meta = tokio::fs::metadata(&path)
                 .await
                 .map_err(read_failed(&path, call.method()))?;
@@ -222,12 +222,12 @@ async fn serve(
         }
         "exists" => {
             let path = expect_path(&params, call)?;
-            check(grants, host, FsAccess::Read, &path)?;
+            check(grants, host, FsAccess::Read, &path).await?;
             Ok(json!(tokio::fs::symlink_metadata(&path).await.is_ok()))
         }
         "list" => {
             let path = expect_path(&params, call)?;
-            check(grants, host, FsAccess::Read, &path)?;
+            check(grants, host, FsAccess::Read, &path).await?;
             let mut names = Vec::new();
             let mut dir = tokio::fs::read_dir(&path)
                 .await
@@ -244,7 +244,7 @@ async fn serve(
         }
         "mkdir" => {
             let path = expect_path(&params, call)?;
-            check(grants, host, FsAccess::Write, &path)?;
+            check(grants, host, FsAccess::Write, &path).await?;
             tokio::fs::create_dir_all(&path)
                 .await
                 .map_err(write_failed(&path, call.method()))?;
@@ -256,8 +256,11 @@ async fn serve(
                 return Err(bad_param(call, "`src` and `dst` must be strings"));
             };
             let dst = PathBuf::from(dst);
-            check(grants, host, FsAccess::Read, &src)?;
-            check(grants, host, FsAccess::Write, &dst)?;
+            check(grants, host, FsAccess::Read, &src).await?;
+            // Renaming out of a directory destroys content there, so
+            // `move` is a write to the source as well as the destination.
+            check(grants, host, FsAccess::Write, &src).await?;
+            check(grants, host, FsAccess::Write, &dst).await?;
             if call.method() == "move" {
                 tokio::fs::rename(&src, &dst).await.map_err(|err| {
                     ModuleError::failed(
@@ -278,7 +281,7 @@ async fn serve(
         }
         "stat" => {
             let path = expect_path(&params, call)?;
-            check(grants, host, FsAccess::Read, &path)?;
+            check(grants, host, FsAccess::Read, &path).await?;
             let meta = tokio::fs::metadata(&path)
                 .await
                 .map_err(read_failed(&path, call.method()))?;
@@ -298,12 +301,24 @@ async fn serve(
             let Some(pattern) = params["pattern"].as_str() else {
                 return Err(bad_param(call, "`pattern` must be a string"));
             };
+            // A restricted caller cannot glob relative patterns: a pattern
+            // like `../*` normalizes to an empty base that matches
+            // everything, so require an absolute pattern when grants apply.
+            if grants.is_some() && !Path::new(pattern).is_absolute() {
+                host.emit_permission_denied("fs.read", pattern);
+                return Err(ModuleError::permission_denied(
+                    "fs",
+                    "fs.read",
+                    pattern.to_string(),
+                ));
+            }
             check(
                 grants,
                 host,
                 FsAccess::Read,
                 &PathBuf::from(glob_base(pattern)),
-            )?;
+            )
+            .await?;
             let mut paths = Vec::new();
             let matches = glob_iter(pattern)
                 .map_err(|err| ModuleError::failed("fs", format!("fs.glob: {err}")))?;
@@ -315,13 +330,18 @@ async fn serve(
                     }
                 }
             }
+            // Post-filter: brace/character classes after the checked base
+            // can produce matches outside it; only granted paths are kept.
+            if let Some(permissions) = grants {
+                paths.retain(|path| permissions.fs_allows(FsAccess::Read, Path::new(path)));
+            }
             paths.sort();
             Ok(json!(paths))
         }
         "watch" | "unwatch" => {
             let path = expect_path(&params, call)?;
             if call.method() == "watch" {
-                check(grants, host, FsAccess::Read, &path)?;
+                check(grants, host, FsAccess::Read, &path).await?;
                 let (ack, ack_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
                 cmds.send(WatchCmd::Add { path, ack })
                     .await
@@ -349,7 +369,7 @@ async fn serve(
 /// under a declared prefix, or the call fails with a typed
 /// [`ModuleError::PermissionDenied`] and a `noisy.permission_denied` bus
 /// event.
-fn check(
+async fn check(
     grants: Option<&Permissions>,
     host: &HostCtx,
     access: FsAccess,
@@ -363,11 +383,40 @@ fn check(
         FsAccess::Write => "fs.write",
     };
     let resource = path.display().to_string();
-    if permissions.fs_allows(access, path) {
+    // Symlink resolution: the lexical prefix check alone admits paths that
+    // traverse a symlink out of the granted prefix. Canonicalize the
+    // deepest existing ancestor (following symlinks) and check the real
+    // target; the non-existing tail is appended lexically.
+    let resolved = resolve_real(path).await;
+    if permissions.fs_allows(access, &resolved) {
         return Ok(());
     }
     host.emit_permission_denied(capability, &resource);
     Err(ModuleError::permission_denied("fs", capability, resource))
+}
+
+/// Resolves symlinks in `path` for the permission check: canonicalizes the
+/// deepest existing ancestor and appends the non-existing tail lexically.
+/// Falls back to the unmodified path when nothing up to the root exists.
+async fn resolve_real(path: &Path) -> PathBuf {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(real) = tokio::fs::canonicalize(&current).await {
+            let mut resolved = real;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                tail.push(name.to_os_string());
+                current = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 /// The portion of a glob pattern before the first wildcard, as a plain

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use noisy_engine::app;
 use noisy_engine::config::{Config, Entry, Overrides};
+use serde_json::{json, Value as Json};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -172,8 +173,26 @@ async fn run(app_dir: &Path, config: Config) -> Result<(), String> {
     // 2. in-tree modules.
     for module in app::in_tree_modules() {
         let name = module.descriptor().name.clone();
+        let mut module_config = config.module_config(&name);
+        // The entry script's fs grants are enforced at the fs module
+        // boundary as well (specification §6.6): `[entry.permissions]` fs
+        // sections must gate the actual path checks, not just the
+        // `noisy.use` capability gate. An explicit `[fs] permissions`
+        // override in `engine.toml` takes precedence (explicit user trust).
+        if name == "fs" {
+            if let Some(permissions) = config.entry_permissions.as_ref() {
+                if permissions.grants("fs") && module_config.get("permissions").is_none() {
+                    let mut obj = match module_config {
+                        Json::Object(map) => map,
+                        _ => serde_json::Map::new(),
+                    };
+                    obj.insert("permissions".into(), json!({ "fs": permissions.fs }));
+                    module_config = Json::Object(obj);
+                }
+            }
+        }
         registry
-            .load(module, config.module_config(&name))
+            .load(module, module_config)
             .await
             .map_err(|e| format!("loading in-tree module `{name}`: {e}"))?;
     }

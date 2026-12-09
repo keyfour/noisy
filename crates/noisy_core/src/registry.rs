@@ -6,7 +6,9 @@ use crate::bus::{core_events, EventBus, NoisyEvent};
 use crate::callback::CallbackHub;
 use crate::error::ModuleError;
 use crate::lua_runtime::{embedded_stdlib, LuaDeps};
-use crate::module::{Command, HostCtx, MethodCall, ModuleContext, ModuleDescriptor, NoisyModule};
+use crate::module::{
+    Command, HostCtx, MethodCall, ModuleContext, ModuleDescriptor, NoisyModule, Permissions,
+};
 use crate::scheduler::{ModuleTask, ShutdownStatus};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -328,11 +330,17 @@ impl ModuleRegistry {
         // module's `engine.toml` entry (explicit user trust).
         let mut permissions = descriptor.permissions.clone();
         if let Some(declared) = config.get("permissions") {
-            permissions = Some(serde_json::from_value(declared.clone()).map_err(|e| {
+            let parsed: Permissions = serde_json::from_value(declared.clone()).map_err(|e| {
                 RegistryError::Descriptor(ModuleError::descriptor(format!(
                     "module `{name}`: invalid permissions section: {e}"
                 )))
-            })?);
+            })?;
+            parsed.validate().map_err(|e| {
+                RegistryError::Descriptor(ModuleError::descriptor(format!(
+                    "module `{name}`: invalid permissions section: {e}"
+                )))
+            })?;
+            permissions = Some(parsed);
         }
         let mut ctx = ModuleContext::new(commands_rx, host, shutdown, config);
         if let Some(permissions) = permissions {

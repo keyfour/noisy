@@ -78,14 +78,20 @@ unrestricted access — appropriate only for trusted core modules.
 Rules of thumb:
 
 - List the narrowest prefixes that still let the module work; path checks
-  are lexical, so `..` traversal cannot escape them.
+  are lexical (defeating `..` traversal) plus symlink resolution, so a
+  link pointing outside a granted prefix is judged by its real target.
 - `fs.read` and `fs.write` are independent; declaring one does not grant
-  the other.
+  the other. `fs.move` needs write access to both the source and the
+  destination.
 - Lua scripts declare their grants in `[entry.permissions]` of
   `engine.toml`; `noisy.use("fs")` without a covering grant is a hard
-  error.
+  error, and the entry's fs grants also apply at the fs module boundary.
 - Users can tighten or widen your grants per deployment through the
-  module's `[<name>.permissions]` table in `engine.toml`.
+  module's `[<name>.permissions]` table in `engine.toml` (the `permissions`
+  key is consumed by the registry, not passed to the module's config).
+- Grants are self-declared and modules can call each other, so this model
+  is least-privilege hygiene, not a confinement boundary between mutually
+  distrusting modules.
 
 ---
 
