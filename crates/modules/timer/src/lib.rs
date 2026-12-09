@@ -16,7 +16,7 @@
 use noisy_core::callback::CallbackToken;
 use noisy_core::error::ModuleError;
 use noisy_core::module::{
-    Command, HostCtx, MethodCall, ModuleContext, ModuleDescriptor, NoisyModule,
+    Command, HostCtx, MethodCall, ModuleContext, ModuleDescriptor, NoisyModule, Permissions,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -65,7 +65,10 @@ async fn serve(
             let ms = params["ms"].as_u64().ok_or_else(|| {
                 ModuleError::failed(
                     "timer",
-                    format!("timer.{}: `ms` must be a non-negative number", call.method()),
+                    format!(
+                        "timer.{}: `ms` must be a non-negative number",
+                        call.method()
+                    ),
                 )
             })?;
             let token = params["fn"].as_u64().ok_or_else(|| {
@@ -160,6 +163,10 @@ impl NoisyModule for TimerModule {
     fn descriptor(&self) -> ModuleDescriptor {
         ModuleDescriptor::new("timer")
             .version("0.1.0")
+            .permissions(Permissions {
+                timer: true,
+                ..Permissions::default()
+            })
             .signals(["fired", "cancelled"])
             .method_params("after", ["ms", "fn"])
             .method_params("every", ["ms", "fn"])
@@ -174,6 +181,7 @@ impl NoisyModule for TimerModule {
             host,
             shutdown,
             config: _,
+            ..
         } = ctx;
         let next = AtomicU64::new(1);
         let timers: Registry = Arc::new(Mutex::new(HashMap::new()));

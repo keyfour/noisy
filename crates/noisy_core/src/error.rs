@@ -20,7 +20,9 @@ pub enum ModuleError {
     /// The synchronous call would re-enter a module that is already waiting
     /// in this caller's synchronous call chain — rejected to prevent
     /// deadlocks (specification §6.1); use `call_async` instead.
-    #[error("re-entrant call rejected: `{from}` would re-enter `{to}` through an in-flight call chain")]
+    #[error(
+        "re-entrant call rejected: `{from}` would re-enter `{to}` through an in-flight call chain"
+    )]
     Reentrant { from: String, to: String },
 
     /// The engine is shutting down; calls and pending commands fail fast.
@@ -38,6 +40,15 @@ pub enum ModuleError {
     /// A module descriptor is invalid.
     #[error("invalid descriptor: {0}")]
     Descriptor(String),
+
+    /// The module (or Lua script) was refused a host resource it did not
+    /// declare (specification §6.2); deny-by-default enforcement.
+    #[error("module `{module}` lacks the `{capability}` permission for `{resource}`")]
+    PermissionDenied {
+        module: String,
+        capability: String,
+        resource: String,
+    },
 }
 
 impl ModuleError {
@@ -70,5 +81,18 @@ impl ModuleError {
     /// Builds [`ModuleError::Descriptor`].
     pub fn descriptor(message: impl Into<String>) -> Self {
         Self::Descriptor(message.into())
+    }
+
+    /// Builds [`ModuleError::PermissionDenied`].
+    pub fn permission_denied(
+        module: impl Into<String>,
+        capability: impl Into<String>,
+        resource: impl Into<String>,
+    ) -> Self {
+        Self::PermissionDenied {
+            module: module.into(),
+            capability: capability.into(),
+            resource: resource.into(),
+        }
     }
 }

@@ -6,9 +6,7 @@ use crate::bus::{core_events, EventBus, NoisyEvent};
 use crate::callback::CallbackHub;
 use crate::error::ModuleError;
 use crate::lua_runtime::{embedded_stdlib, LuaDeps};
-use crate::module::{
-    Command, HostCtx, MethodCall, ModuleContext, ModuleDescriptor, NoisyModule,
-};
+use crate::module::{Command, HostCtx, MethodCall, ModuleContext, ModuleDescriptor, NoisyModule};
 use crate::scheduler::{ModuleTask, ShutdownStatus};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -42,10 +40,7 @@ pub enum RegistryError {
 
     /// A depends entry is not in the loaded set.
     #[error("module `{module}` depends on unloaded module `{depends_on}`")]
-    MissingDependency {
-        module: String,
-        depends_on: String,
-    },
+    MissingDependency { module: String, depends_on: String },
 
     /// The descriptor failed validation.
     #[error(transparent)]
@@ -114,9 +109,7 @@ impl CallRouter {
         let Some(tx) = self.route(target) else {
             return Err(ModuleError::unavailable(target));
         };
-        if caller != ENGINE_CALLER
-            && self.blocked_chain(target, caller)
-        {
+        if caller != ENGINE_CALLER && self.blocked_chain(target, caller) {
             return Err(ModuleError::Reentrant {
                 from: caller.to_string(),
                 to: target.to_string(),
@@ -174,7 +167,11 @@ impl CallRouter {
         tokio::spawn(async move {
             let (reply_tx, reply_rx) = oneshot::channel();
             let attempt = tx
-                .send(Command::MethodCall(MethodCall::new(method, params, Some(reply_tx))))
+                .send(Command::MethodCall(MethodCall::new(
+                    method,
+                    params,
+                    Some(reply_tx),
+                )))
                 .await;
 
             let result = match attempt {
@@ -262,7 +259,10 @@ impl ModuleRegistry {
 
     /// Descriptors of all loaded modules (the namespace source for Lua).
     pub fn descriptors(&self) -> Vec<ModuleDescriptor> {
-        self.entries.values().map(|e| e.descriptor.clone()).collect()
+        self.entries
+            .values()
+            .map(|e| e.descriptor.clone())
+            .collect()
     }
 
     /// Assembles the dependencies for the Lua runtime: an engine-level host
@@ -293,7 +293,11 @@ impl ModuleRegistry {
     /// Loads a module: validates its descriptor, uniqueness, and depends
     /// set, wires the command channel and host context, spawns the module
     /// actor, and emits `noisy.service_started` (specification §3.2).
-    pub async fn load(&mut self, module: Box<dyn NoisyModule>, config: Value) -> Result<(), RegistryError> {
+    pub async fn load(
+        &mut self,
+        module: Box<dyn NoisyModule>,
+        config: Value,
+    ) -> Result<(), RegistryError> {
         let descriptor = module.descriptor();
         descriptor.validate()?;
         let name = descriptor.name.clone();
@@ -319,7 +323,21 @@ impl ModuleRegistry {
             self.router.clone(),
             self.callbacks.clone(),
         );
-        let ctx = ModuleContext::new(commands_rx, host, shutdown, config);
+        // Effective grants (specification §6.2): the descriptor's declared
+        // permissions, replaced by an explicit `permissions` section in the
+        // module's `engine.toml` entry (explicit user trust).
+        let mut permissions = descriptor.permissions.clone();
+        if let Some(declared) = config.get("permissions") {
+            permissions = Some(serde_json::from_value(declared.clone()).map_err(|e| {
+                RegistryError::Descriptor(ModuleError::descriptor(format!(
+                    "module `{name}`: invalid permissions section: {e}"
+                )))
+            })?);
+        }
+        let mut ctx = ModuleContext::new(commands_rx, host, shutdown, config);
+        if let Some(permissions) = permissions {
+            ctx = ctx.with_permissions(permissions);
+        }
 
         let join = module.start(ctx);
 
@@ -382,10 +400,7 @@ impl ModuleRegistry {
                     report.stopped.push(name);
                 }
                 ShutdownStatus::TimedOut => {
-                    self.emit_core(
-                        core_events::SHUTDOWN_TIMEOUT,
-                        json!({ "module": name }),
-                    );
+                    self.emit_core(core_events::SHUTDOWN_TIMEOUT, json!({ "module": name }));
                     report.stragglers.push(name);
                 }
             }
@@ -408,8 +423,16 @@ mod tests {
     fn blocked_chain_detects_cycles() {
         let router = CallRouter::default();
         // a is waiting on b; b is waiting on c
-        router.blocked.lock().unwrap().insert("a".into(), "b".into());
-        router.blocked.lock().unwrap().insert("b".into(), "c".into());
+        router
+            .blocked
+            .lock()
+            .unwrap()
+            .insert("a".into(), "b".into());
+        router
+            .blocked
+            .lock()
+            .unwrap()
+            .insert("b".into(), "c".into());
 
         // c calling a would re-enter a while a waits (transitively) on c
         assert!(router.blocked_chain("a", "c"));

@@ -23,7 +23,10 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
 fn defaults_when_no_engine_toml() {
     let dir = temp_dir("defaults");
     let config = load(&dir, &Overrides::default());
-    assert_eq!(config.entry, Entry::Lua(std::path::PathBuf::from("app.lua")));
+    assert_eq!(
+        config.entry,
+        Entry::Lua(std::path::PathBuf::from("app.lua"))
+    );
     assert_eq!(config.log_level, LogLevel::Info);
     assert_eq!(config.capacity, 1024);
     assert_eq!(config.shutdown_timeout_ms, 2000);
@@ -60,7 +63,11 @@ tick_interval_ms = 0
     );
     assert_eq!(config.tick_interval_ms("timer_pool"), 1000, "default tick");
     assert_eq!(
-        config.module_config("timer_pool").as_object().expect("table").len(),
+        config
+            .module_config("timer_pool")
+            .as_object()
+            .expect("table")
+            .len(),
         0,
         "reserved keys only are stripped"
     );
@@ -116,8 +123,7 @@ fn invalid_values_fail_fast() {
         "[engine]\nlog_level = \"verbose\"\n",
     )
     .expect("engine.toml");
-    let error =
-        Config::load(&dir, &Overrides::default()).expect_err("bad log level");
+    let error = Config::load(&dir, &Overrides::default()).expect_err("bad log level");
     assert!(error.to_string().contains("log_level"), "readable: {error}");
 
     let dir = temp_dir("bad_cli");
@@ -127,4 +133,43 @@ fn invalid_values_fail_fast() {
     };
     let error = Config::load(&dir, &overrides).expect_err("bad CLI level");
     assert!(error.to_string().contains("log-level"), "readable: {error}");
+}
+
+#[test]
+fn entry_permissions_are_parsed_into_grants() {
+    let dir = temp_dir("entry_permissions");
+    std::fs::write(
+        dir.join("engine.toml"),
+        r#"
+[entry]
+type = "lua"
+script = "app.lua"
+
+[entry.permissions]
+process = false
+
+[entry.permissions.fs]
+read = ["/data"]
+write = ["/data/out"]
+
+[entry.permissions.net]
+hosts = ["example.com"]
+ports = [443]
+"#
+        .trim_start(),
+    )
+    .expect("engine.toml");
+
+    let config = load(&dir, &Overrides::default());
+    let permissions = config.entry_permissions.expect("declared grants");
+    assert_eq!(permissions.fs.read, vec!["/data"]);
+    assert_eq!(permissions.fs.write, vec!["/data/out"]);
+    assert_eq!(permissions.net.hosts, vec!["example.com"]);
+    assert_eq!(permissions.net.ports, vec![443]);
+    assert!(!permissions.process);
+
+    // without the section, scripts are unrestricted
+    let dir = temp_dir("entry_permissions_absent");
+    let config = load(&dir, &Overrides::default());
+    assert!(config.entry_permissions.is_none());
 }

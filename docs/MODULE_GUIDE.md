@@ -56,6 +56,37 @@ Conventions:
 - `depends` must be a subset of loaded modules; the engine checks it
   topologically at boot.
 
+### Permissions
+
+If your module touches host resources (filesystem, network, processes,
+timers, crypto), declare the grants it needs in a `permissions` section.
+A declared section is deny-by-default: anything not granted fails at the
+module boundary with a typed `PermissionDenied` error and a
+`noisy.permission_denied` bus event. Omitting the section means
+unrestricted access — appropriate only for trusted core modules.
+
+```jsonc
+{
+  "name": "notes",
+  "version": "0.1.0",
+  "permissions": {
+    "fs": { "read": ["/data"], "write": ["/data/notes"] }
+  }
+}
+```
+
+Rules of thumb:
+
+- List the narrowest prefixes that still let the module work; path checks
+  are lexical, so `..` traversal cannot escape them.
+- `fs.read` and `fs.write` are independent; declaring one does not grant
+  the other.
+- Lua scripts declare their grants in `[entry.permissions]` of
+  `engine.toml`; `noisy.use("fs")` without a covering grant is a hard
+  error.
+- Users can tighten or widen your grants per deployment through the
+  module's `[<name>.permissions]` table in `engine.toml`.
+
 ---
 
 ## 3. Host Services

@@ -1,6 +1,7 @@
 //! Engine configuration (`engine.toml`, specification §8/§6.5): parsed
 //! completely before any module is loaded — with CLI overrides applied.
 
+use noisy_core::module::Permissions;
 use serde_json::Value as Json;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,9 @@ pub struct Config {
     pub plugin_paths: Vec<PathBuf>,
     /// Per-module configuration tables (`[<module_name>]`).
     pub module_configs: Vec<(String, Json)>,
+    /// The entry script's declared grants (specification §6.2):
+    /// `[entry.permissions]` in `engine.toml`.
+    pub entry_permissions: Option<Permissions>,
 }
 
 /// Where the application starts.
@@ -116,9 +120,11 @@ impl Config {
             Some("lua") | None => Entry::Lua(PathBuf::from(
                 entry_string(entry, "script").unwrap_or("app.lua"),
             )),
-            Some(other) => return Err(ConfigError(format!(
-                "[entry] type = `{other}` is not `lua` or `module`"
-            ))),
+            Some(other) => {
+                return Err(ConfigError(format!(
+                    "[entry] type = `{other}` is not `lua` or `module`"
+                )))
+            }
         };
         if let Some(value) = &overrides.entry {
             // `--entry`: a `.lua` path is a Lua entry, anything else names
@@ -131,13 +137,17 @@ impl Config {
         }
 
         let log_level = if let Some(text) = &overrides.log_level {
-            LogLevel::parse(text)
-                .ok_or_else(|| ConfigError(format!("--log-level `{text}` is not debug|info|warn|error")))?
+            LogLevel::parse(text).ok_or_else(|| {
+                ConfigError(format!("--log-level `{text}` is not debug|info|warn|error"))
+            })?
         } else {
             engine_string(engine, "log_level")
                 .map(|text| {
-                    LogLevel::parse(text)
-                        .ok_or_else(|| ConfigError(format!("[engine] log_level `{text}` is not debug|info|warn|error")))
+                    LogLevel::parse(text).ok_or_else(|| {
+                        ConfigError(format!(
+                            "[engine] log_level `{text}` is not debug|info|warn|error"
+                        ))
+                    })
                 })
                 .transpose()?
                 .unwrap_or(LogLevel::Info)
@@ -150,8 +160,7 @@ impl Config {
         let shutdown_timeout_ms = overrides
             .shutdown_timeout_ms
             .or_else(|| {
-                engine_int(engine, "shutdown_timeout_ms")
-                    .and_then(|v| u64::try_from(v).ok())
+                engine_int(engine, "shutdown_timeout_ms").and_then(|v| u64::try_from(v).ok())
             })
             .unwrap_or(2000);
         let hot_reload = !overrides.no_hot_reload
@@ -168,23 +177,27 @@ impl Config {
                 items
                     .iter()
                     .map(|i| {
-                        i.as_str().map(PathBuf::from).ok_or_else(|| {
-                            ConfigError("[plugins] paths must be strings".into())
-                        })
+                        i.as_str()
+                            .map(PathBuf::from)
+                            .ok_or_else(|| ConfigError("[plugins] paths must be strings".into()))
                     })
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()?
             .unwrap_or_default();
 
+        let entry_permissions = parsed
+            .get("entry")
+            .and_then(|t| t.get("permissions"))
+            .map(process_toml_value)
+            .map(serde_json::from_value::<Permissions>)
+            .transpose()
+            .map_err(|e| ConfigError(format!("[entry] permissions: {e}")))?;
+
         let module_configs = parsed
             .iter()
-            .filter(|(key, _)| {
-                !matches!(key.as_str(), "engine" | "entry" | "plugins")
-            })
-            .map(|(key, value)| {
-                (key.clone(), process_toml_value(value))
-            })
+            .filter(|(key, _)| !matches!(key.as_str(), "engine" | "entry" | "plugins"))
+            .map(|(key, value)| (key.clone(), process_toml_value(value)))
             .collect();
 
         Ok(Self {
@@ -195,6 +208,7 @@ impl Config {
             hot_reload,
             plugin_paths,
             module_configs,
+            entry_permissions,
         })
     }
 
@@ -211,7 +225,9 @@ impl Config {
     /// Per-module engine knob: how often a dynamic module's tick fires.
     /// 0 disables the tick.
     pub fn tick_interval_ms(&self, name: &str) -> u64 {
-        self.module_config(name)["tick_interval_ms"].as_u64().unwrap_or(1000)
+        self.module_config(name)["tick_interval_ms"]
+            .as_u64()
+            .unwrap_or(1000)
     }
 }
 
@@ -234,7 +250,11 @@ fn process_toml_value(value: &toml::Value) -> Json {
             .map(|(k, v)| (k.clone(), process_toml_value(v)))
             .collect::<serde_json::Map<_, _>>()
             .into(),
-        toml::Value::Array(items) => items.iter().map(process_toml_value).collect::<Vec<_>>().into(),
+        toml::Value::Array(items) => items
+            .iter()
+            .map(process_toml_value)
+            .collect::<Vec<_>>()
+            .into(),
         toml::Value::String(s) => Json::from(s.clone()),
         toml::Value::Integer(i) => Json::from(*i),
         toml::Value::Float(f) => Json::from(*f),

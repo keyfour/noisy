@@ -810,6 +810,50 @@ names a module as the entry point. The engine loads it, calls start, and
 lets it wire reactions and make calls like any module. A Lua `app.lua` and a
 module app can coexist on the same bus.
 
+### 6.6 Capability-Based Permissions
+
+Every host-touching operation is permission-gated at the module boundary
+(deny-by-default). A module declares its host-resource needs in the
+descriptor's `permissions` section; a declared section means only the
+listed grants are allowed — an undeclared section (`None`) means
+unrestricted host access, reserved for the trusted in-tree modules.
+
+```jsonc
+{
+  "name": "notes",
+  "version": "0.1.0",
+  "permissions": {
+    "fs":    { "read": ["/data"], "write": ["/data/notes"] },
+    "net":   { "hosts": ["example.com"], "ports": [443] },
+    "process": false,
+    "timer": true,
+    "crypto": true
+  }
+}
+```
+
+Enforcement rules:
+
+- **fs**: every path is checked after lexical normalization (which defeats
+  `..` traversal); reads (read, read_bytes, exists, list, stat, glob, watch)
+  must fall under a `fs.read` prefix, writes (write, append, delete, mkdir,
+  move, copy) under a `fs.write` prefix. A read grant never implies a write
+  grant and vice versa.
+- **net / process** (planned modules): host/port and argv checks at the
+  module boundary against the same grant shape.
+- **Lua**: a script's grants come from `[entry.permissions]` in
+  `engine.toml` (or its owning module's declared grants). `noisy.use("fs")`
+  without a covering `fs` grant fails with a hard typed error.
+- **Config override**: `engine.toml` may replace a module's declared grants
+  with a `permissions` key in the module's own section
+  (`[<module>] permissions = { ... }`) — explicit user trust.
+- Every denial emits `noisy.permission_denied` on the bus with
+  `{ module, capability, resource }` and surfaces as the typed
+  `ModuleError::PermissionDenied`.
+
+Out of scope for v0.1.x: runtime user-prompt flows, per-call quotas, and
+out-of-process containment. Symlink-based traversal is deferred.
+
 ---
 
 ## 7. Dependency Governance

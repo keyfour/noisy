@@ -12,6 +12,7 @@ use crate::registry::CallRouter;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -64,6 +65,12 @@ pub struct ModuleDescriptor {
     /// Other modules this one depends on, validated at boot.
     #[serde(default)]
     pub depends: Vec<String>,
+    /// Declared host-resource grants (specification §6.2). `None` — the
+    /// default — means unrestricted host access (trusted modules); a
+    /// declared section means deny-by-default: only the listed grants are
+    /// allowed. `engine.toml` may replace the declared grants per module.
+    #[serde(default)]
+    pub permissions: Option<Permissions>,
 }
 
 impl ModuleDescriptor {
@@ -75,6 +82,7 @@ impl ModuleDescriptor {
             signals: Vec::new(),
             methods: Vec::new(),
             depends: Vec::new(),
+            permissions: None,
         }
     }
 
@@ -112,6 +120,12 @@ impl ModuleDescriptor {
         self
     }
 
+    /// Builder: declares the permission grants (deny-by-default).
+    pub fn permissions(mut self, permissions: Permissions) -> Self {
+        self.permissions = Some(permissions);
+        self
+    }
+
     /// Looks up a method declaration.
     pub fn method_decl(&self, name: &str) -> Option<&MethodDecl> {
         self.methods.iter().find(|m| m.name == name)
@@ -119,7 +133,9 @@ impl ModuleDescriptor {
 
     /// Fully-qualified signal names this module may emit.
     pub fn full_signal_names(&self) -> impl Iterator<Item = String> + '_ {
-        self.signals.iter().map(move |s| format!("{}.{}", self.name, s))
+        self.signals
+            .iter()
+            .map(move |s| format!("{}.{}", self.name, s))
     }
 
     /// Validates naming and uniqueness rules:
@@ -184,18 +200,153 @@ impl ModuleDescriptor {
                 self.name
             )));
         }
+        if let Some(permissions) = &self.permissions {
+            permissions
+                .validate()
+                .map_err(|e| ModuleError::Descriptor(format!("module `{}`: {e}", self.name)))?;
+        }
         Ok(())
     }
 }
 
 fn check_identifier(name: &str, what: &str) -> Result<(), String> {
     let mut chars = name.chars();
-    let starts_ok = chars.next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false);
+    let starts_ok = chars
+        .next()
+        .map(|c| c.is_ascii_alphabetic())
+        .unwrap_or(false);
     let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
     if starts_ok && rest_ok {
         return Ok(());
     }
-    Err(format!("invalid {what} `{name}`: expected `[A-Za-z][A-Za-z0-9_]*`"))
+    Err(format!(
+        "invalid {what} `{name}`: expected `[A-Za-z][A-Za-z0-9_]*`"
+    ))
+}
+
+/// The fs access kind a permission check guards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsAccess {
+    /// Reading (also listing, statting, and watching).
+    Read,
+    /// Creating or modifying content (also deleting and renaming into).
+    Write,
+}
+
+/// Declared host-resource grants (specification §6.2). A declared
+/// [`Permissions`] section means deny-by-default: every host-touching
+/// operation is rejected with [`ModuleError::PermissionDenied`] unless it
+/// falls under a listed grant. Absent (`None`) means unrestricted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Permissions {
+    /// Filesystem read/write path prefixes.
+    #[serde(default)]
+    pub fs: FsPermissions,
+    /// Network hosts and ports.
+    #[serde(default)]
+    pub net: NetPermissions,
+    /// Process spawn permission.
+    #[serde(default)]
+    pub process: bool,
+    /// Timer permission.
+    #[serde(default)]
+    pub timer: bool,
+    /// Crypto permission.
+    #[serde(default)]
+    pub crypto: bool,
+}
+
+/// Filesystem grants: path prefixes (both forms accepted per grant).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsPermissions {
+    /// Granted read path prefixes.
+    #[serde(default)]
+    pub read: Vec<String>,
+    /// Granted write path prefixes.
+    #[serde(default)]
+    pub write: Vec<String>,
+}
+
+/// Network grants.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetPermissions {
+    /// Granted host names / domains.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// Granted ports.
+    #[serde(default)]
+    pub ports: Vec<u16>,
+}
+
+impl Permissions {
+    /// The capability a `noisy.use`-style module gate requires, if the
+    /// module touches host resources at all.
+    pub fn required_capability(module: &str) -> Option<&'static str> {
+        match module {
+            "fs" => Some("fs"),
+            "net" => Some("net"),
+            "process" => Some("process"),
+            "timer" => Some("timer"),
+            "crypto" => Some("crypto"),
+            _ => None,
+        }
+    }
+
+    /// Whether the declared grants cover `capability` (specification §6.2).
+    pub fn grants(&self, capability: &str) -> bool {
+        match capability {
+            "fs" => !self.fs.read.is_empty() || !self.fs.write.is_empty(),
+            "net" => !self.net.hosts.is_empty() || !self.net.ports.is_empty(),
+            "process" => self.process,
+            "timer" => self.timer,
+            "crypto" => self.crypto,
+            _ => true,
+        }
+    }
+
+    /// Whether `path` (after lexical normalization, which defeats `..`
+    /// traversal in the grant check) falls under a granted prefix.
+    pub fn fs_allows(&self, access: FsAccess, path: &Path) -> bool {
+        let prefixes = match access {
+            FsAccess::Read => &self.fs.read,
+            FsAccess::Write => &self.fs.write,
+        };
+        let normalized = normalize_path(path);
+        prefixes
+            .iter()
+            .any(|prefix| normalized.starts_with(normalize_path(Path::new(prefix))))
+    }
+
+    /// Structural check: granted paths must be non-empty strings.
+    pub fn validate(&self) -> Result<(), String> {
+        for prefix in self.fs.read.iter().chain(self.fs.write.iter()) {
+            if prefix.trim().is_empty() {
+                return Err("permissions.fs paths must be non-empty".into());
+            }
+        }
+        for host in &self.net.hosts {
+            if host.trim().is_empty() {
+                return Err("permissions.net hosts must be non-empty".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Lexical normalization: resolves `.` and `..` components without touching
+/// the filesystem, so a granted prefix cannot be escaped by traversal.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// A method invocation delivered to a module. The receiver replies exactly
@@ -295,16 +446,37 @@ pub struct ModuleContext {
     pub shutdown: CancellationToken,
     /// Per-module configuration snapshot taken at load time.
     pub config: Value,
+    /// Declared grants for this module, or `None` for unrestricted host
+    /// access (specification §6.2).
+    permissions: Option<Permissions>,
 }
 
 impl ModuleContext {
-    pub(crate) fn new(commands: CommandReceiver, host: HostCtx, shutdown: CancellationToken, config: Value) -> Self {
+    pub(crate) fn new(
+        commands: CommandReceiver,
+        host: HostCtx,
+        shutdown: CancellationToken,
+        config: Value,
+    ) -> Self {
         Self {
             commands,
             host,
             shutdown,
             config,
+            permissions: None,
         }
+    }
+
+    /// Builder: installs this module's declared grants (deny-by-default
+    /// enforcement, specification §6.2).
+    pub fn with_permissions(mut self, permissions: Permissions) -> Self {
+        self.permissions = Some(permissions);
+        self
+    }
+
+    /// The module's grants, when a permissions section was declared.
+    pub fn permissions(&self) -> Option<&Permissions> {
+        self.permissions.as_ref()
     }
 
     /// The next command, or `None` once every sender has been dropped
@@ -361,7 +533,12 @@ pub struct HostCtx {
 }
 
 impl HostCtx {
-    pub(crate) fn new(module: String, bus: EventBus, router: CallRouter, callbacks: CallbackHub) -> Self {
+    pub(crate) fn new(
+        module: String,
+        bus: EventBus,
+        router: CallRouter,
+        callbacks: CallbackHub,
+    ) -> Self {
         Self {
             module,
             bus,
@@ -383,7 +560,8 @@ impl HostCtx {
     /// Publishes `"{module}.{kind}"` onto the bus. Returns `false` when no
     /// subscriber was listening.
     pub fn emit(&self, kind: &str, payload: impl Into<Value>) -> bool {
-        self.bus.emit(NoisyEvent::new(self.module.clone(), kind, payload))
+        self.bus
+            .emit(NoisyEvent::new(self.module.clone(), kind, payload))
     }
 
     /// Publishes a structured log entry as the canonical `log.entry` bus
@@ -404,6 +582,21 @@ impl HostCtx {
         ));
     }
 
+    /// Publishes the canonical `noisy.permission_denied` event: the
+    /// owning module was refused a host resource it did not declare
+    /// (specification §6.2).
+    pub fn emit_permission_denied(&self, capability: &str, resource: &str) {
+        self.bus.emit(NoisyEvent::new(
+            "noisy",
+            "permission_denied",
+            json!({
+                "module": self.module.clone(),
+                "capability": capability,
+                "resource": resource,
+            }),
+        ));
+    }
+
     /// Synchronous request/reply to another module with a timeout.
     /// Rejected with [`ModuleError::Reentrant`] when the target module is
     /// already waiting inside this caller's synchronous call chain.
@@ -414,13 +607,20 @@ impl HostCtx {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, ModuleError> {
-        self.router.call(&self.module, module, method, params, timeout).await
+        self.router
+            .call(&self.module, module, method, params, timeout)
+            .await
     }
 
     /// Fires a command at another module; the reply arrives later on this
     /// module's command stream as [`Command::AsyncReply`] with the
     /// returned call id. Use this for anything recursive or long-running.
-    pub fn call_async(&self, module: &str, method: &str, params: Value) -> Result<u64, ModuleError> {
+    pub fn call_async(
+        &self,
+        module: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<u64, ModuleError> {
         self.router.call_async(&self.module, module, method, params)
     }
 
@@ -478,5 +678,70 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("duplicate method"));
     }
-}
 
+    #[test]
+    fn fs_grants_use_normalized_prefix_matching() {
+        let permissions = Permissions {
+            fs: FsPermissions {
+                read: vec!["/data".into()],
+                write: vec!["/data/out".into()],
+            },
+            ..Permissions::default()
+        };
+        use FsAccess::{Read, Write};
+        assert!(permissions.fs_allows(Read, Path::new("/data/file.txt")));
+        assert!(permissions.fs_allows(Read, Path::new("/data/sub/file.txt")));
+        assert!(permissions.fs_allows(Read, Path::new("/data/../data/file.txt")));
+        assert!(!permissions.fs_allows(Read, Path::new("/etc/passwd")));
+        // traversal must not escape the grant prefix
+        assert!(!permissions.fs_allows(Read, Path::new("/data/../etc/passwd")));
+        // sibling prefix must not match ("/dataout" is not under "/data")
+        assert!(!permissions.fs_allows(Read, Path::new("/dataout/x")));
+        // a read grant is not a write grant, and vice versa
+        assert!(!permissions.fs_allows(Write, Path::new("/data/file.txt")));
+        assert!(permissions.fs_allows(Write, Path::new("/data/out/x")));
+    }
+
+    #[test]
+    fn capability_gates_for_module_use() {
+        assert_eq!(Permissions::required_capability("fs"), Some("fs"));
+        assert_eq!(Permissions::required_capability("net"), Some("net"));
+        assert_eq!(Permissions::required_capability("process"), Some("process"));
+        assert_eq!(Permissions::required_capability("timer"), Some("timer"));
+        assert_eq!(Permissions::required_capability("crypto"), Some("crypto"));
+        assert_eq!(Permissions::required_capability("gadget"), None);
+
+        let permissions = Permissions {
+            fs: FsPermissions {
+                read: vec!["/data".into()],
+                write: Vec::new(),
+            },
+            timer: true,
+            ..Permissions::default()
+        };
+        assert!(permissions.grants("fs"));
+        assert!(permissions.grants("timer"));
+        assert!(!permissions.grants("net"));
+        assert!(!permissions.grants("crypto"));
+        assert!(permissions.grants("anything-else"));
+    }
+
+    #[test]
+    fn permissions_section_round_trips_through_serde() {
+        let descriptor: ModuleDescriptor = serde_json::from_value(json!({
+            "name": "m",
+            "version": "0.1.0",
+            "permissions": { "fs": { "read": ["/data"] }, "net": { "hosts": ["example.com"] } }
+        }))
+        .expect("descriptor with permissions");
+        let permissions = descriptor.permissions.expect("declared");
+        assert_eq!(permissions.fs.read, vec!["/data"]);
+        assert_eq!(permissions.net.hosts, vec!["example.com"]);
+        assert!(!permissions.process);
+
+        let plain: ModuleDescriptor =
+            serde_json::from_value(json!({ "name": "m", "version": "0.1.0" }))
+                .expect("descriptor without permissions");
+        assert!(plain.permissions.is_none());
+    }
+}

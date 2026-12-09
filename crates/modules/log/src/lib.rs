@@ -15,7 +15,7 @@
 
 use noisy_core::error::ModuleError;
 use noisy_core::module::{
-    Command, HostCtx, LogLevel, ModuleContext, ModuleDescriptor, NoisyModule,
+    Command, HostCtx, LogLevel, ModuleContext, ModuleDescriptor, NoisyModule, Permissions,
 };
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -83,6 +83,7 @@ impl NoisyModule for LogModule {
     fn descriptor(&self) -> ModuleDescriptor {
         ModuleDescriptor::new("log")
             .version("0.1.0")
+            .permissions(Permissions::default())
             .signals(["entry"])
             .method_params("debug", ["msg", "fields"])
             .method_params("info", ["msg", "fields"])
@@ -97,6 +98,7 @@ impl NoisyModule for LogModule {
             host,
             shutdown,
             config: _,
+            ..
         } = ctx;
         let filter = self.filter;
         let mut events = host.on("log.");
@@ -134,7 +136,11 @@ impl NoisyModule for LogModule {
 
 /// Publishes a call-backed entry through `host.log`: exactly one canonical
 /// `log.entry` event, mirrored by this module's own subscription.
-fn mirror_call(filter: &Arc<MirrorFilter>, host: &HostCtx, call: &noisy_core::module::MethodCall) -> Result<Value, ModuleError> {
+fn mirror_call(
+    filter: &Arc<MirrorFilter>,
+    host: &HostCtx,
+    call: &noisy_core::module::MethodCall,
+) -> Result<Value, ModuleError> {
     if let Some(level) = level_from_method(call.method()) {
         let params = call.params();
         let Some(msg) = params["msg"].as_str() else {
@@ -182,15 +188,13 @@ fn mirror(filter: &Arc<MirrorFilter>, event: &noisy_core::bus::NoisyEvent) {
     }
     let module = event.payload["module"].as_str().unwrap_or("?");
     let msg = event.payload["msg"].as_str().unwrap_or_default();
-    let fields = event.payload["fields"]
-        .as_object()
-        .and_then(|fields| {
-            if fields.is_empty() {
-                None
-            } else {
-                Some(Value::Object(fields.clone()).to_string())
-            }
-        });
+    let fields = event.payload["fields"].as_object().and_then(|fields| {
+        if fields.is_empty() {
+            None
+        } else {
+            Some(Value::Object(fields.clone()).to_string())
+        }
+    });
     match level {
         DEBUG => tracing::debug!(module, fields, "{msg}"),
         INFO => tracing::info!(module, fields, "{msg}"),
@@ -205,7 +209,12 @@ mod tests {
 
     #[test]
     fn parses_and_renders_levels() {
-        for (name, value) in [("debug", DEBUG), ("info", INFO), ("warn", WARN), ("error", ERROR)] {
+        for (name, value) in [
+            ("debug", DEBUG),
+            ("info", INFO),
+            ("warn", WARN),
+            ("error", ERROR),
+        ] {
             assert_eq!(MirrorFilter::parse(name), Some(value), "{name}");
         }
         assert_eq!(MirrorFilter::parse("chatty"), None);
